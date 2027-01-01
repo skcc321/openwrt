@@ -30,9 +30,9 @@ Inherited third-party material added by the downstream changes:
   * DTS files ipq5018-ax3000-v2.dtsi and ipq5018-ax3000-v2-dual.dts:
     GPL-2.0-or-later OR MIT. The board wiring follows the public Yongwrt
     board source (yongnetwork/yongwrt-xiaomi_ax3000v1v2 at 4d7196f, its flash
-    map is not used); the files are derived from OpenWrt/ImmortalWrt board
-    files. Exact OpenWrt/ImmortalWrt donor commits are not pinned: this is
-    a credit, not a claim of an exact reproduction.
+    map is not used); credit is due to the OpenWrt and ImmortalWrt board files
+    these follow. Exact OpenWrt/ImmortalWrt donor commits are not pinned:
+    this is a credit, not a claim of derivation or exact reproduction.
 
 Files written for this project (package/system/ra80-dual-ab,
 package/system/ra80-v2-no-upgrade, the uboot-envtools strict-CRC patch
@@ -45,4 +45,7 @@ dumps, firmware images, signing keys or device-specific identifiers.
 Permission to redistribute Xiaomi board-data files has not been
 established; do not add them to this tree or to images built from it.
 Built images are not distributed. The OTA trust key, unit serial and
-wired peer address are build-time inputs with no default.
+peer address must be supplied at package build time. The boot guard
+keeps a fallback peer address, 192.168.1.2, used only if the injected
+/etc/ra80-ab/gateway file is missing; in a built image that file is
+present, so the fallback is dead code there.
