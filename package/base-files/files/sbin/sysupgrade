@@ -363,6 +363,10 @@ if [ -n "$CONF_RESTORE" ]; then
 	exit $?
 fi
 
+if type platform_check_upgrade_allowed >/dev/null 2>&1; then
+	platform_check_upgrade_allowed || exit 1
+fi
+
 type platform_check_image >/dev/null 2>/dev/null || {
 	echo "Firmware upgrade is not implemented for this platform." >&2
 	exit 1

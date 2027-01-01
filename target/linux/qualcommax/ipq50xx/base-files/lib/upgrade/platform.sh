@@ -4,7 +4,7 @@ PART_NAME=firmware
 REQUIRE_IMAGE_METADATA=1
 
 RAMFS_COPY_BIN='dumpimage fw_printenv fw_setenv head seq'
-RAMFS_COPY_DATA='/etc/fw_env.config /var/lock/fw_printenv.lock'
+RAMFS_COPY_DATA='/etc/fw_env.config /var/lock/fw_printenv.lock /lib/upgrade/ra80-v2-no-upgrade'
 
 xiaomi_initramfs_prepare() {
 	# Wipe UBI if running initramfs
@@ -165,11 +165,23 @@ linksys_mx_pre_upgrade() {
 	fi
 }
 
+# xiaomi,ax3000-v2: upgrades are refused. The only supported update path is the
+# signed, slot-aware ra80-ota updater; there is no generic sysupgrade writer.
+platform_check_upgrade_allowed() {
+	if [ -e /lib/upgrade/ra80-v2-no-upgrade ] || [ "$(board_name)" = 'xiaomi,ax3000-v2' ]; then
+		echo "xiaomi,ax3000-v2: sysupgrade is disabled; use ra80-ota" >&2
+		return 1
+	fi
+	return 0
+}
+
 platform_check_image() {
+	platform_check_upgrade_allowed || return 74
 	return 0;
 }
 
 platform_pre_upgrade() {
+	platform_check_upgrade_allowed || exit 1
 	case "$(board_name)" in
 	xiaomi,ax6000)
 		xiaomi_initramfs_prepare
@@ -178,6 +190,7 @@ platform_pre_upgrade() {
 }
 
 platform_do_upgrade() {
+	platform_check_upgrade_allowed || exit 1
 	case "$(board_name)" in
 	cmcc,mr3000d-ci|\
 	cmcc,pz-l8|\

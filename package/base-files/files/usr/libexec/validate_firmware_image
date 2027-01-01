@@ -39,6 +39,11 @@ err_to_bool() {
 	[ "$1" -ne 0 ] && echo 0 || echo 1
 }
 
+if type platform_check_upgrade_allowed >/dev/null 2>&1 && ! platform_check_upgrade_allowed >&2; then
+	printf '%s\n' '{"valid":false,"forceable":false,"allow_backup":false,"tests":{}}'
+	exit 0
+fi
+
 fwtool_check_signature "$1" >&2
 FWTOOL_SIGNATURE=$?
 [ "$FWTOOL_SIGNATURE" -ne 0 ] && notify_firmware_invalid

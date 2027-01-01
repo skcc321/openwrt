@@ -4,6 +4,10 @@
 
 include /lib/upgrade
 
+if type platform_check_upgrade_allowed >/dev/null 2>&1; then
+	platform_check_upgrade_allowed || exit 1
+fi
+
 v "Performing system upgrade..."
 if type 'platform_do_upgrade' >/dev/null 2>/dev/null; then
 	platform_do_upgrade "$IMAGE"

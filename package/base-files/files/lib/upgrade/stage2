@@ -132,6 +132,10 @@ kill_remaining() { # [ <signal> [ <loop> ] ]
 	done
 }
 
+if type platform_check_upgrade_allowed >/dev/null 2>&1; then
+	platform_check_upgrade_allowed || exit 1
+fi
+
 indicate_upgrade
 
 while read -r a b c; do
