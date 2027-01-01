@@ -10,7 +10,7 @@
 #      the six loader flags present once, flags 0/1, counters decimal
 # Timing contract (t_22f30ac6): C1-C4 and the preparation of the write (the PRE-WRITE section, every local probe: ls/ip/netstat/ping/dd/
 #   fw_printenv/strict probe) run as ONE background job under ONE wall clock, PRE_MAX = 90 s, and are KILLED when it expires (no timeout applet
-#   exists in the image, so the watchdog is a plain sleep + kill). The writer lock (/tmp/ra80-ab-guard.lock) is NOT held during it: it is taken
+#   exists in the image: CONFIG_BUSYBOX_DEFAULT_TIMEOUT is not set in its BusyBox 1.37, so the watchdog is one `read -t` clock that is killed with SIGKILL, see tmo). The writer lock (/tmp/ra80-ab-guard.lock) is NOT held during it: it is taken
 #   only for the write section (attempt gate, fw_setenv, read-back), waiting at most LOCK_MAX = 10 s. So the 300 s trial supervisor
 #   (ra80-ab-supervisor), which defers only while that lock is held, can never be starved by a slow or hung probe; the write section itself is
 #   a local NAND erase + program (seconds), and nothing ever reboots during it.
@@ -37,27 +37,37 @@ GW_DEFAULT=192.168.1.2
 
 report() { logger -t ra80-ab-guard -- "$*" 2>/dev/null || :; printf '%s\n' "$*" 2>/dev/null || :; }
 refuse() { report "REFUSED: $*"; exit 1; }
+# killjob PID: KILL the job PID and its direct children (a hung probe), read from /proc: field 4 of stat is the parent.
+killjob() {
+    local d l kids= job=$1
+    set +f
+    for d in /proc/[0-9]*; do
+        { read -r l < "$d/stat"; } 2>/dev/null || continue
+        set -f; set -- ${l##*) }; set +f
+        [ "${2:-}" != "$job" ] || kids="$kids ${d#/proc/}"
+    done
+    set -f; kill -KILL $kids "$job"
+}
 # tmo SECS CMD ARGS...: run CMD (a background job), KILL it and its direct children (a hung probe, found in /proc: busybox pgrep sees nothing under qemu-user) after SECS. Status 124 on a timeout, else
-# CMD's status. The watchdog closes fd 9 (so it can never hold the writer lock) and is stopped, with its sleep, as soon as CMD ends.
+# CMD's status (125: no private wait descriptor, nothing was run). No helper of tmo (watchdog, mkfifo, rm; the job itself keeps fd 9 so that `flock 9` can take the writer lock) holds fd 9 and nothing is cleaned up after the job (the fifo name is removed right after it is opened); the watchdog is stopped as soon as CMD ends.
+# The watchdog's clock is ONE `read -t SECS` on a private fifo that nothing ever writes (no forked sleep, no trap): there is no startup window in which a signal can be
+# lost, no child to orphan, and it is stopped with SIGKILL, which cannot be trapped, swallowed by an inherited handler or ignored (the updater runs the guard with TERM ignored:
+# a TERM-based stop would leave the parent waiting for the whole bound). Codex t_f8ce27a8 finding 1; BusyBox 1.37 has no `timeout` applet (CONFIG_BUSYBOX_DEFAULT_TIMEOUT is not set).
 tmo() {
-    local s=$1 p w rc
+    local s=$1 p w rc x rdy=$work/wd.clock
     shift
-    "$@" &
+    mkfifo "$rdy" 9>&- || { report "no private wait descriptor (mkfifo failed): nothing was run"; return 125; }
+    exec 7<>"$rdy"                                   # held open read+write by the parent only: the watchdog's `read -t` on it times out and never sees data or EOF
+    rm -f "$rdy" 9>&- || :                           # the name goes away at once (the open descriptor keeps the fifo): no housekeeping is left for after the job, i.e. after the writer lock was taken
+    "$@" 7>&- &
     p=$!
-    ( exec 9>&- ; sleep "$s" & sp=$! ; trap 'kill "$sp"; exit 0' TERM
-      if wait "$sp"; then
-          kids=; set +f                        # direct children of the job (a hung probe), read from /proc: field 4 of stat is the parent
-          for d in /proc/[0-9]*; do
-              { read -r l < "$d/stat"; } 2>/dev/null || continue
-              set -f; set -- ${l##*) }; set +f
-              [ "${2:-}" != "$p" ] || kids="$kids ${d#/proc/}"
-          done
-          set -f; kill -KILL $kids "$p"
-      fi ) >/dev/null 2>&1 </dev/null &
+    ( exec 9>&-
+      read -r -t "$s" x <&7 || killjob "$p" ) >/dev/null 2>&1 </dev/null &
     w=$!
     wait "$p" && rc=0 || rc=$?
-    kill "$w" >/dev/null 2>&1 || :
+    kill -KILL "$w" >/dev/null 2>&1 || :
     wait "$w" >/dev/null 2>&1 || :
+    exec 7>&-
     [ "$rc" -ne 137 ] || rc=124
     return "$rc"
 }
