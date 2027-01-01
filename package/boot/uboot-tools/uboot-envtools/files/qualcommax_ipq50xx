@@ -1,3 +1,7 @@
+# xiaomi,ax3000-v2: no generic ubootenv/fw_env.config; ra80-dual-ab ships its own
+# strict single-copy configuration and owns every environment write.
+[ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = "xiaomi,ax3000-v2" ] && exit 0
+
 [ -e /etc/config/ubootenv ] && exit 0
 
 touch /etc/config/ubootenv

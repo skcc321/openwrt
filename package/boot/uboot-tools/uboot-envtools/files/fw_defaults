@@ -1,5 +1,8 @@
 . /lib/functions/uci-defaults.sh
 
+# xiaomi,ax3000-v2: the slot guard owns the loader environment; never read it here.
+[ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = "xiaomi,ax3000-v2" ] && exit 0
+
 fw_loadenv
 
 board_config_update

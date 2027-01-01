@@ -1,0 +1,40 @@
+Subject: tools: env: opt in to refusing an invalid single-copy CRC
+
+The installed-A guard checks the raw snapshot before invoking fw_setenv.
+Check again inside its own load/modify/write transaction: otherwise a later
+bad read can turn a warning into a destructive rewrite of default values.
+Also refuse an MTD ECC error after the read/modify preservation read and
+before any erase. Keep default behaviour for callers that do not opt in.
+
+--- a/tools/env/fw_env.c
++++ b/tools/env/fw_env.c
+@@ -1050,6 +1050,17 @@ static int flash_write_buf(int dev, int fd, void *buf, size_t count)
+ 		if (write_total != rc)
+ 			return -1;
+ 
++		if (DEVTYPE(dev) == MTD_NANDFLASH &&
++		    getenv("FW_ENV_REQUIRE_VALID_CRC")) {
++			struct mtd_ecc_stats ecc;
++
++			if (ioctl(fd, ECCGETSTATS, &ecc) < 0 || ecc.failed) {
++				fprintf(stderr, "MTD ECC check failed before erase\n");
++				free(data);
++				return -1;
++			}
++		}
++
+ #ifdef DEBUG
+ 		fprintf(stderr, "Preserving data ");
+ 		if (block_seek != 0)
+@@ -1448,6 +1448,11 @@ int fw_env_open(struct env_opts *opts)
+ 		crc0 = crc32(0, (uint8_t *)single->data, ENV_SIZE);
+ 		crc0_ok = (crc0 == single->crc);
+ 		if (!crc0_ok) {
++			if (getenv("FW_ENV_REQUIRE_VALID_CRC")) {
++				fprintf(stderr, "Bad CRC: refusing environment transaction\n");
++				ret = -EBADMSG;
++				goto open_cleanup;
++			}
+ 			fprintf(stderr,
+ 				"Warning: Bad CRC, using default environment\n");
+ 			memcpy(single->data, default_environment,
