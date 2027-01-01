@@ -1,0 +1,48 @@
+NOTICE - Xiaomi AX3000 (RA80 board revision R0203) downstream changes
+
+This tree is OpenWrt v25.12.7 (9b2171e9c4934faed2e074f9075c26686b55b505)
+plus downstream changes for the Xiaomi AX3000 V2 (R0203). It is not an
+OpenWrt or Xiaomi release. OpenWrt, Linux, U-Boot and other inherited
+files keep their own copyright and licence notices (COPYING, LICENSES/,
+per-file SPDX lines and patch headers); those notices remain in force.
+
+Inherited third-party material added by the downstream changes:
+  * QPIC SPI-NAND ECC patches (target/linux/qualcommax/patches-6.12/
+    0091-*, 0422-*): author Ziyang Huang (From and Signed-off-by in both
+    patch headers; 0091 also Signed-off-by Mark Brown). They were added by
+    the downstream commit d863ea9720, whose message records the OpenWrt
+    commit 32a7931017f1734f762de5a758c79240a73e63c5
+    (https://github.com/openwrt/openwrt/pull/24763, Signed-off-by Robert
+    Marko) and a partial backport to 25.12 signed off by Alle4you. Original
+    authors and Signed-off-by lines are kept in the patch headers and in
+    that commit message.
+  * YT921x DSA driver and tagger (target/linux/generic/files/drivers/net/
+    dsa/yt921x*, target/linux/generic/files/net/dsa/tag_yt921x.c):
+    SPDX GPL-2.0-or-later. The 11 driver files carry Copyright (c) 2025
+    David Yang and Copyright (c) 2026 zcop; the tagger carries Copyright
+    (c) 2025 David Yang only. The two backport patches 894-01/894-02 are
+    From and Signed-off-by David Yang and carry no separate copyright
+    header. The 14 files are byte-identical to
+    yongnetwork/yongwrt-xiaomi_ax3000v1v2 at
+    4d7196f9b9cae148b8af2fe80070a0352d7a6468 (recorded comparison of
+    SHA-256 hashes against that donor tree). Which upstream copy the zcop
+    line came from is not established here; the headers are kept as found.
+  * DTS files ipq5018-ax3000-v2.dtsi and ipq5018-ax3000-v2-dual.dts:
+    GPL-2.0-or-later OR MIT. The board wiring follows the public Yongwrt
+    board source (yongnetwork/yongwrt-xiaomi_ax3000v1v2 at 4d7196f, its flash
+    map is not used); the files are derived from OpenWrt/ImmortalWrt board
+    files. Exact OpenWrt/ImmortalWrt donor commits are not pinned: this is
+    a credit, not a claim of an exact reproduction.
+
+Files written for this project (package/system/ra80-dual-ab,
+package/system/ra80-v2-no-upgrade, the uboot-envtools strict-CRC patch
+and the board-support edits) are Copyright (c) 2026 Viktor Sych and are
+licensed under GPL-2.0-only. The envtools patch, being a change to
+U-Boot fw_env.c, follows that file's GPL-2.0-or-later terms.
+
+This tree contains no Xiaomi board data (BDF), calibration (ART), NAND
+dumps, firmware images, signing keys or device-specific identifiers.
+Permission to redistribute Xiaomi board-data files has not been
+established; do not add them to this tree or to images built from it.
+Built images are not distributed. The OTA trust key, unit serial and
+wired peer address are build-time inputs with no default.
