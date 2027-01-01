@@ -181,6 +181,30 @@ define Device/linksys_spnmx56
 endef
 TARGET_DEVICES += linksys_spnmx56
 
+# Xiaomi AX3000 V2 (R0203, YT9215S): dual-slot A/B profile. Radios are disabled
+# and no board data is packaged; the update path is the signed ra80-ota updater
+# (sysupgrade is refused in platform.sh).
+define Device/xiaomi_ax3000-v2-dual
+	$(call Device/FitImageLzma)
+	DEVICE_VENDOR := Xiaomi
+	DEVICE_MODEL := AX3000
+	DEVICE_VARIANT := V2 (dual slot A/B)
+	DEVICE_DTS_CONFIG := config@mp03.3
+	SOC := ipq5018
+	BLOCKSIZE := 128k
+	PAGESIZE := 2048
+	NAND_SIZE := 128m
+	KERNEL_IN_UBI := 1
+	IMAGES := dual.ubi
+	IMAGE/dual.ubi := append-ubi
+	DEVICE_PACKAGES := \
+		kmod-qca-nss-dp \
+		kmod-dsa-yt921x \
+		ra80-dual-ab \
+		ra80-v2-no-upgrade
+endef
+TARGET_DEVICES += xiaomi_ax3000-v2-dual
+
 define Device/xiaomi_ax6000
 	$(call Device/FitImage)
 	$(call Device/UbiFit)
