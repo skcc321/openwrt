@@ -1,0 +1,268 @@
+#!/bin/sh
+# RA80-02 R0203 boot confirmation (minimal guard). Design: docs/ra80-02-ota-best-practice-alignment.md sections 2-3.
+# Native shape: an S99 script resets the loader's try counters ("this boot is good"), as OpenWrt's bootcount scripts do.
+# Four conditions must hold first, one sample each (no neighbour table, no keepalive, no second sample, no pinned offsets):
+#   C1 the running slot is proven three ways: ubi0's mtd name (rootfs=A, rootfs_1=B), the ubi.mtd= command line, flag_boot_rootfs
+#   C2 /rom is squashfs on ubiblock0_1 and /overlay is ubifs ubi0_2 rw (a normal flash boot, not a RAM or rescue root)
+#   C3 br-lan has one IPv4 address, at least one lan* port has carrier, dropbear listens on :22 (bounded wait, confirm mode only),
+#      then ONE ping of the configured gateway/peer, 3 of 3 replies (RA80-01's health item 2, owner decision 2026-12-31 "1:1")
+#   C4 the environment decodes cleanly: 0:APPSBLENV name, bad_blocks 0, fw_printenv exit 0 with empty stderr on a raw copy,
+#      the six loader flags present once, flags 0/1, counters decimal
+# Timing contract (t_22f30ac6): C1-C4 and the preparation of the write (the PRE-WRITE section, every local probe: ls/ip/netstat/ping/dd/
+#   fw_printenv/strict probe) run as ONE background job under ONE wall clock, PRE_MAX = 90 s, and are KILLED when it expires (no timeout applet
+#   exists in the image, so the watchdog is a plain sleep + kill). The writer lock (/tmp/ra80-ab-guard.lock) is NOT held during it: it is taken
+#   only for the write section (attempt gate, fw_setenv, read-back), waiting at most LOCK_MAX = 10 s. So the 300 s trial supervisor
+#   (ra80-ab-supervisor), which defers only while that lock is held, can never be starved by a slow or hung probe; the write section itself is
+#   a local NAND erase + program (seconds), and nothing ever reboots during it.
+# One write rule: write iff ota!=0 or bs!=1 or last!=slot or try[slot]>=3. The write is one fw_setenv -s batch
+#   ota 0, bs 1, try1 0, try2 0, last <slot>   (the arm batch differs only in ota 1), then a raw read-back. At most one per boot.
+#   ra80-ab-guard                          DISARMED: prints, writes nothing
+#   ra80-ab-guard --confirm-this-boot ID   one attempt for this boot_id (waits up to 60 s for C3)
+#   ra80-ab-guard --decide                 read-only: print slot, decision and tuple, never write
+#   ra80-ab-guard --can-arm ID             read-only: succeeds only if --arm-trial could be attempted now
+#   ra80-ab-guard --arm-trial ID           OTA only: from a confirmed running slot one batch makes the next boot a loader trial of
+#                                          the other slot. Needs the updater's verified-target marker for this boot.
+# The test seam RA80_AB_ROOT (prefix for /sys /proc /dev /tmp /etc) is honoured ONLY when it is set (never on a device).
+set -efu
+export LC_ALL=C
+umask 077
+R=${RA80_AB_ROOT:-}
+C3_WAIT=60                  # total bound of C3 in confirm mode: local-fact polling + the one ping
+PING_MAX=5                  # ping -w: hard deadline of the single 3-packet ping
+PRE_MAX=90                  # ONE wall-clock bound for the whole pre-write section (C1-C4 + write preparation), watchdog-killed
+LOCK_MAX=10                 # bound of the wait for the writer lock (taken only around the write)
+[ -z "${R}" ] || { PRE_MAX=${RA80_AB_PRE_MAX:-$PRE_MAX}; LOCK_MAX=${RA80_AB_LOCK_MAX:-$LOCK_MAX}; }   # tests only, like the root seam
+GW_FILE=$R/etc/ra80-ab/gateway   # ONE line: a dotted-quad IPv4 literal; a MISSING file means the lab default
+GW_DEFAULT=192.168.1.2
+
+report() { logger -t ra80-ab-guard -- "$*" 2>/dev/null || :; printf '%s\n' "$*" 2>/dev/null || :; }
+refuse() { report "REFUSED: $*"; exit 1; }
+# tmo SECS CMD ARGS...: run CMD (a background job), KILL it and its direct children (a hung probe, found in /proc: busybox pgrep sees nothing under qemu-user) after SECS. Status 124 on a timeout, else
+# CMD's status. The watchdog closes fd 9 (so it can never hold the writer lock) and is stopped, with its sleep, as soon as CMD ends.
+tmo() {
+    local s=$1 p w rc
+    shift
+    "$@" &
+    p=$!
+    ( exec 9>&- ; sleep "$s" & sp=$! ; trap 'kill "$sp"; exit 0' TERM
+      if wait "$sp"; then
+          kids=; set +f                        # direct children of the job (a hung probe), read from /proc: field 4 of stat is the parent
+          for d in /proc/[0-9]*; do
+              { read -r l < "$d/stat"; } 2>/dev/null || continue
+              set -f; set -- ${l##*) }; set +f
+              [ "${2:-}" != "$p" ] || kids="$kids ${d#/proc/}"
+          done
+          set -f; kill -KILL $kids "$p"
+      fi ) >/dev/null 2>&1 </dev/null &
+    w=$!
+    wait "$p" && rc=0 || rc=$?
+    kill "$w" >/dev/null 2>&1 || :
+    wait "$w" >/dev/null 2>&1 || :
+    [ "$rc" -ne 137 ] || rc=124
+    return "$rc"
+}
+unknown() {
+    trap - EXIT
+    report "WRITE OUTCOME UNKNOWN: $*; do not retry; inspect via UART; private tmpfs receipt: $work"
+    dd if="$R/dev/mtd10ro" of="$work/after-error.bin" bs="$ERASE" count=1 iflag=fullblock 2> "$work/after-error.log" || :
+    exit 2
+}
+fact() { [ "$(cat "$1" 2>/dev/null)" = "$2" ]; }
+
+mode=disarmed
+case "$#:${1:-}" in
+0:) report 'DISARMED: no write authorized'; exit 0 ;;
+1:--decide) mode=decide ;;
+2:--confirm-this-boot) mode=confirm ;;
+2:--arm-trial) mode=arm ;;
+2:--can-arm) mode=canarm ;;
+*) refuse 'usage: ra80-ab-guard [--decide | --confirm-this-boot ID | --can-arm ID | --arm-trial ID]' ;;
+esac
+boot_id=$(cat "$R/proc/sys/kernel/random/boot_id") || refuse 'missing boot ID'
+printf '%s\n' "$boot_id" | grep -Eq '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' || refuse 'bad boot ID'
+[ "$mode" = decide ] || [ "$2" = "$boot_id" ] || refuse 'explicit current boot ID required'
+if [ "$mode" = arm ]; then
+    grep -qFx "boot_id=$boot_id" "$R/tmp/ra80-ota/verified" 2>/dev/null || refuse 'no verified-target marker for this boot (the updater writes it only after read-back)'
+    [ -s "$R/etc/ota/pending" ] || refuse 'no /etc/ota/pending marker'
+fi
+
+ERASE=65536 SIZE=65536          # replaced by the values of the shipped fw_env.config before anything is written
+work=$(mktemp -d "$R/tmp/ra80-ab-guard.XXXXXX") || refuse 'no scratch space'
+trap 'rm -rf "$work"' EXIT
+trap 'exit 1' HUP INT TERM PIPE
+attempt=$R/tmp/ra80-ab-guard.attempt-$boot_id
+if [ "$mode" != decide ]; then [ ! -e "$attempt" ] || refuse 'a write has already been attempted this boot'; fi
+
+# --- C1: which slot am I (the names the DT gives the two rootfs partitions: no offsets, no sizes, no mtd numbers) -----------
+SLOT=
+c1_slot() {
+    local n name v
+    n=$(cat "$R/sys/class/ubi/ubi0/mtd_num") || return 1
+    name=$(cat "$R/sys/class/mtd/mtd$n/name") || return 1
+    case "$name" in rootfs) SLOT=0 ;; rootfs_1) SLOT=1 ;; *) return 1 ;; esac
+    v=$(awk '{for(i=1;i<=NF;i++) if ($i ~ /^ubi\.mtd=/) {n++; a=$i}} END {if (n==1) print substr(a,9); else exit 1}' "$R/proc/cmdline") || return 1
+    [ "$v" = "$name" ]
+}
+
+# --- C2: a normal flash boot ----------------------------------------------------------------------------------------------
+c2_mounts() {
+    local rom
+    rom=$(cat "$R/sys/class/block/ubiblock0_1/dev") && [ -n "$rom" ] || return 1
+    awk -v rom="$rom" '
+        $5=="/rom" || $5=="/overlay" {for(i=7;i<=NF && $i!="-";i++) {}}
+        $5=="/rom" {r++; if ($3==rom && $4=="/" && $(i+1)=="squashfs" && $6 ~ /^ro(,|$)/) rok++}
+        $5=="/overlay" {o++; if ($4=="/" && $(i+1)=="ubifs" && $(i+2) ~ /^(\/dev\/ubi0_2|ubi0:rootfs_data)$/ && $6 ~ /^rw(,|$)/ && $(i+3) ~ /^rw(,|$)/) ook++}
+        END {exit !(r==1 && o==1 && rok==1 && ook==1)}' "$R/proc/self/mountinfo"
+}
+
+# --- C3: local reachability facts, no peer --------------------------------------------------------------------------------
+ADDR=
+c3_local() {
+    local p carrier=0 addr
+    ls -1 "$R/sys/class/net/br-lan/brif" > "$work/ports" || return 1          # (set -f: no globbing in this script)
+    for p in $(cat "$work/ports"); do
+        case "$p" in lan*) fact "$R/sys/class/net/$p/carrier" 1 && carrier=1 ;; esac
+    done
+    [ "$carrier" = 1 ] || return 1
+    ip -4 -o addr show dev br-lan scope global > "$work/address" || return 1
+    addr=$(awk '$2=="br-lan" && $3=="inet" {split($4,a,"/"); ip=a[1]; n++} END {if(n!=1) exit 1; print ip}' "$work/address") || return 1
+    netstat -lntp > "$work/sockets" || return 1
+    ADDR=$addr
+    awk -v a="$addr" '$1=="tcp" && ($4==a ":22" || $4=="0.0.0.0:22") && $6=="LISTEN" && $7 ~ /^[0-9]+\/dropbear$/ {ok=1} END {exit !ok}' "$work/sockets"
+}
+
+# The gateway/peer: validated as a strict dotted-quad literal BEFORE it reaches ping (no name lookup is possible, no option can be injected).
+# One line; four decimal octets of 1-3 digits without leading zeros, 0..255 (so at most 15 characters); not 0.x, 127.x, multicast/reserved (>=224).
+GW=
+gateway_addr() {
+    if [ -e "$GW_FILE" ] || [ -L "$GW_FILE" ]; then
+        [ -f "$GW_FILE" ] && [ ! -L "$GW_FILE" ] || return 1
+        GW=$(awk 'NR>1 {exit 1} {n=split($0,o,"."); if (n!=4) exit 1
+                for(i=1;i<=4;i++) if (o[i] !~ /^(0|[1-9][0-9]?[0-9]?)$/ || o[i]+0>255) exit 1
+                if (o[1]+0==0 || o[1]+0==127 || o[1]+0>=224) exit 1; print $0}' "$GW_FILE") || return 1
+    else
+        GW=$GW_DEFAULT
+    fi
+    [ -n "$GW" ]
+}
+# C3 last item (RA80-01 health battery item 2): ONE `ping -c3`, all 3 replies; busybox exits 0 under -w only if all -c replies came.
+c3_ping() {
+    [ "$GW" != "$ADDR" ] || return 1         # pinging itself proves nothing
+    ping -4 -c 3 -W 1 -w "$PING_MAX" "$GW" > "$work/ping" 2>&1 &&
+    grep -Eq '^3 packets transmitted, 3 packets received, ' "$work/ping"
+}
+
+# --- C4: the environment, read raw from the loader's fixed location and decoded by the strict-CRC tool ---------------------
+cfg=$R/etc/ra80-ab/fw_env.config      # shipped, read-only: "<dev> <start> <env size> <erase size> <sectors>"
+ROOTFS= OTA= BS= LAST= T1= T2=
+snapshot() {                          # raw copy of the env erase unit, decoded by fw_printenv; sets ERASE, SIZE and the files
+    set -- $(cat "$cfg") || return 1
+    [ "$#" -eq 5 ] && [ "$1" = "$R/dev/mtd10" ] && [ "$2" = 0x0 ] || return 1
+    SIZE=$(($3)) ERASE=$(($4))
+    [ "$SIZE" -gt 0 ] && [ "$ERASE" -ge "$SIZE" ] || return 1
+    fact "$R/sys/class/mtd/mtd10/name" '0:APPSBLENV' && fact "$R/sys/class/mtd/mtd10/bad_blocks" 0 || return 1
+    dd if="$R/dev/mtd10ro" of="$work/env.bin" bs="$ERASE" count=1 iflag=fullblock 2> "$work/err" &&
+    [ "$(wc -c < "$work/env.bin")" -eq "$ERASE" ] || return 1
+    printf '%s 0x0 0x%x 0x%x 1\n' "$work/env.bin" "$SIZE" "$ERASE" > "$work/file.config"
+    fw_printenv -c "$work/file.config" > "$work/printed" 2> "$work/err" && [ ! -s "$work/err" ] || return 1
+    sort "$work/printed" > "$work/sorted"
+}
+envval() { awk -F= -v k="$1" '$1==k {n++; v=substr($0,length(k)+2)} END {if (n!=1) exit 1; print v}' "$work/printed"; }
+read_flags() {
+    local v
+    for v in flag_boot_rootfs flag_boot_success flag_last_success flag_ota_reboot; do
+        case "$(envval "$v")" in 0|1) ;; *) return 1 ;; esac
+    done
+    for v in flag_try_sys1_failed flag_try_sys2_failed; do
+        case "$(envval "$v")" in 0|[1-9]|[1-9][0-9]|[1-9][0-9][0-9]) ;; *) return 1 ;; esac
+    done
+    ROOTFS=$(envval flag_boot_rootfs) BS=$(envval flag_boot_success) LAST=$(envval flag_last_success) OTA=$(envval flag_ota_reboot)
+    T1=$(envval flag_try_sys1_failed) T2=$(envval flag_try_sys2_failed)
+}
+
+# --- the PRE-WRITE section: a background job under tmo (see the timing contract); it leaves its results in $work/pre.vars ---------------
+prewrite() {
+    c1_slot || refuse 'C1 running-slot proof (ubi0 mtd name, ubi.mtd= and the slot must agree)'
+    c2_mounts || refuse 'C2 /rom squashfs on ubiblock0_1 and /overlay ubifs rw'
+    gateway_addr || refuse "C3 $GW_FILE must hold one strict dotted-quad IPv4 literal (or be absent: default $GW_DEFAULT)"
+    if [ "$mode" = confirm ]; then
+        waited=0
+        until c3_local; do
+            waited=$((waited + 2))
+            [ "$waited" -le $((C3_WAIT - PING_MAX)) ] || refuse "C3 local network facts not true after $((C3_WAIT - PING_MAX))s (br-lan IPv4, lan carrier, dropbear on :22)"
+            sleep 2
+        done
+    else
+        c3_local || refuse 'C3 local network facts (br-lan IPv4, lan carrier, dropbear on :22)'
+    fi
+    c3_ping || refuse "C3 ping of the gateway $GW did not get 3 of 3 replies"
+    snapshot && read_flags || refuse 'C4 environment (0:APPSBLENV, no bad blocks, clean strict-CRC decode, six canonical loader flags)'
+    [ "$ROOTFS" = "$SLOT" ] || refuse "C1 loader selected slot $ROOTFS but slot $SLOT is running"
+    if [ "$SLOT" = 0 ]; then T=$T1; else T=$T2; fi
+
+    # --- the one write rule ---
+    tuple="rootfs=$ROOTFS bs=$BS last=$LAST ota=$OTA try1=$T1 try2=$T2"
+    if [ "$OTA" != 0 ] || [ "$BS" != 1 ] || [ "$LAST" != "$SLOT" ] || [ "$T" -ge 3 ]; then decision=confirm; else decision=noop; fi
+    NEXT=write MSG=
+    case "$mode" in
+    decide) NEXT=report MSG="slot=$SLOT decision=$decision $tuple" ;;
+    canarm|arm)
+        [ "$OTA$BS$LAST" = "01$SLOT" ] || refuse "cannot arm: the running slot is not in a confirmed state ($tuple)"
+        decision=arm-trial
+        if [ "$mode" = canarm ]; then NEXT=report MSG="CAN-ARM: slot $SLOT confirmed, no write attempted this boot"; fi ;;
+    esac
+    if [ "$NEXT" = write ] && [ "$decision" = noop ]; then NEXT=noop MSG="NOOP: slot $SLOT confirmed ($tuple)"; fi
+    if [ "$NEXT" = write ]; then
+        OTA_VAL=0; [ "$mode" != arm ] || OTA_VAL=1
+        printf '%s\n' "flag_ota_reboot $OTA_VAL" 'flag_boot_success 1' 'flag_try_sys1_failed 0' \
+            'flag_try_sys2_failed 0' "flag_last_success $SLOT" > "$work/set" || refuse 'no transaction file'
+        # the writer must be the strict-CRC build: on an all-zero (bad CRC) file it has to refuse
+        dd if=/dev/zero of="$work/probe.bin" bs="$SIZE" count=1 iflag=fullblock 2> "$work/err" &&
+        printf '%s 0x0 0x%x 0x%x 1\n' "$work/probe.bin" "$SIZE" "$ERASE" > "$work/probe.config" || refuse 'strict CRC probe fixture'
+        if FW_ENV_REQUIRE_VALID_CRC=1 fw_setenv -c "$work/probe.config" -s "$work/set" > "$work/probe.out" 2> "$work/err"; then
+            refuse 'writer does not enforce strict CRC'
+        fi
+        grep -qFx 'Bad CRC: refusing environment transaction' "$work/err" || refuse 'strict CRC probe failed unexpectedly'
+        awk -F= 'NR==FNR {split($0,a," "); v[a[1]]=a[2]; next} $1 in v {$0=$1 "=" v[$1]} {print}' \
+            "$work/set" "$work/sorted" | sort > "$work/expected" || refuse 'cannot prepare expected values'
+        dd if="$work/env.bin" of="$work/tail.before" bs="$SIZE" skip=1 2> "$work/err" || refuse 'cannot snapshot tail'
+    fi
+    printf "NEXT='%s'\nMSG='%s'\nSLOT='%s'\nSIZE='%s'\nERASE='%s'\ndecision='%s'\n" "$NEXT" "$MSG" "$SLOT" "$SIZE" "$ERASE" "$decision" > "$work/pre.vars"
+}
+rc=0
+tmo "$PRE_MAX" prewrite || rc=$?
+[ "$rc" -ne 124 ] || refuse "pre-write section exceeded ${PRE_MAX}s and was killed (a probe is stuck); nothing was written"
+[ "$rc" -eq 0 ] && [ -s "$work/pre.vars" ] || exit 1          # the section already said why
+. "$work/pre.vars"
+
+# --- the writer lock: ONLY around the write section (bounded wait); a read-only caller only checks that no writer is active ------------
+exec 9>"$R/tmp/ra80-ab-guard.lock"
+rc=0
+case "$NEXT" in
+write)  tmo "$LOCK_MAX" flock 9 || rc=$? ;;
+report) flock -n 9 || rc=$? ;;
+esac
+[ "$rc" -eq 0 ] || refuse 'another invocation (or the trial supervisor returning to the other slot) holds the writer lock'
+case "$NEXT" in
+report) report "$MSG"; exit 0 ;;
+noop)   report "$MSG" ;;
+write)
+    trap '' HUP INT QUIT TERM PIPE TSTP TTIN TTOU
+    fact "$R/proc/sys/kernel/random/boot_id" "$boot_id" && mkdir "$attempt" || refuse 'final attempt gate'
+    report "WRITE ATTEMPT ($decision, slot $SLOT): one APPSBLENV erase unit only"
+    FW_ENV_REQUIRE_VALID_CRC=1 fw_setenv -c "$cfg" -s "$work/set" > "$work/write.out" 2> "$work/err" &&
+    [ ! -s "$work/err" ] || unknown 'native writer returned an error or warning'
+    snapshot && cmp -s "$work/sorted" "$work/expected" &&
+    dd if="$work/env.bin" of="$work/tail.after" bs="$SIZE" skip=1 2> "$work/err" &&
+    cmp -s "$work/tail.before" "$work/tail.after" || unknown 'read-back mismatch at the loader location'
+    report "CONFIRMED ($decision, slot $SLOT): full environment and protected tail verified" ;;
+esac
+exec 9>&-
+# update marker (confirm mode): a confirmed running slot resolves an unresolved marker, whichever way the trial went
+if [ "$mode" = confirm ] && [ -e "$R/etc/ota/pending" ]; then
+    from=$(sed -n 's/^from=\([01]\)$/\1/p' "$R/etc/ota/pending" 2>/dev/null) || from=
+    if [ -n "$from" ] && [ "$from" != "$SLOT" ]; then res=promoted; else res=returned; fi
+    { printf 'result=%s\nslot=%s\n' "$res" "$SLOT"; cat "$R/etc/ota/pending"; } > "$R/etc/ota/last-result" 2>/dev/null || :
+    rm -f "$R/etc/ota/pending" 2>/dev/null || :
+fi
+exit 0

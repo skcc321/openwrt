@@ -1,0 +1,312 @@
+#!/bin/sh
+# ra80-ota (RA80-02 R0203, V2): signed over-the-air update of the OTHER slot with trial boot and automatic return.
+#   ra80-ota check                 fetch and verify the signed manifest, report (read-only)
+#   ra80-ota apply --serial N [--restart]
+#                                  verify, stage in RAM, write ONLY the other slot, read back, restore the keep-config
+#                                  tar into the new slot, then ONE guarded APPSBLENV batch arms a loader trial. With
+#                                  --restart the unit restarts at once, otherwise the operator restarts when ready.
+#   ra80-ota rollback --yes        test-boot the OTHER slot again, only when both overlays prove that slot is a confirmed (promoted) image of a recorded
+#                                  serial that nothing has rewritten since (read-only look at the other overlay, NO slot write): ONE guarded APPSBLENV
+#                                  batch (the arm batch), then the operator restarts. See docs/ra80-02-ota-rollback.md.
+#   ra80-ota status                running slot, serial, schema, pending/last result
+#   ra80-ota clear-pending         remove an unresolved /etc/ota/pending after the operator has looked at it
+# Exit codes: 0 ok, 2 refused or failed (the running slot and the environment are untouched unless the output says ARMED),
+# 3 up to date, 4 ENV STATE UNKNOWN (the guard's arm batch ended with an unknown outcome: do not restart, do not re-apply). Manifest: canonical text, usign signature over the raw bytes, trusted keys = /etc/ota/keys/*.pub.
+# Seam RA80_AB_ROOT (prefix for /sys /proc /dev /tmp /etc; tests only) enables RA80_OTA_FETCH and RA80_OTA_MEMINFO.
+set -u
+export LC_ALL=C
+umask 077
+R=${RA80_AB_ROOT:-}
+FETCH_CMD=; MEMINFO=/proc/meminfo; RESTART=reboot
+if [ -n "$R" ]; then FETCH_CMD=${RA80_OTA_FETCH:-}; MEMINFO=$R/proc/meminfo; RESTART=${RA80_AB_RESTART:-reboot}; fi
+LIB=${RA80_OTA_PLATFORM:-/usr/lib/ra80-ota/ra80-v2-platform.sh}
+[ -z "$R" ] || LIB=${RA80_OTA_PLATFORM:-$R/usr/lib/ra80-ota/ra80-v2-platform.sh}
+# shellcheck disable=SC1090
+. "$LIB" || { echo "REFUSED: cannot load $LIB" >&2; exit 2; }
+ETC=$R/etc/ota
+WORKROOT=$R/tmp/ra80-ota
+MIN_FREE_KB=25600
+GUARD=/usr/sbin/ra80-ab-guard
+[ -z "$R" ] || GUARD=${RA80_AB_GUARD:-$GUARD}
+WORK=; HAVE_LOCK=; KEEP=; ATTACHED=; MOUNTED=
+
+die() { echo "REFUSED: $*" >&2; exit 2; }
+say() { printf '%s\n' "$*"; }
+cleanup() {
+	[ -z "$MOUNTED" ] || umount "$MOUNTED" >/dev/null 2>&1
+	[ -z "$ATTACHED" ] || ubidetach -d 1 >/dev/null 2>&1
+	[ -n "$WORK" ] && [ -z "$KEEP" ] && rm -rf "$WORK"
+	[ -n "$HAVE_LOCK" ] && rmdir "$WORKROOT.lock" 2>/dev/null
+	return 0
+}
+trap cleanup EXIT
+trap 'exit 2' INT TERM HUP
+
+is_uint() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; [ "${#1}" -le 9 ] && { [ "$1" = 0 ] || [ "${1#0}" = "$1" ]; }; }
+
+fetch() { # <url> <file>
+	if [ -n "$FETCH_CMD" ]; then $FETCH_CMD "$1" "$2"; return; fi
+	case "$1" in
+	https://*|http://*) uclient-fetch -q -O "$2" "$1" ;;
+	*) return 1 ;;
+	esac
+}
+
+verify_signature() { # <manifest> <sig>
+	local k n=0
+	for k in "$ETC"/keys/*.pub; do
+		[ -f "$k" ] || continue
+		n=$((n + 1))
+		usign -V -q -m "$1" -p "$k" -x "$2" 2>/dev/null && return 0
+	done
+	[ "$n" -gt 0 ] || echo "no public key in $ETC/keys" >&2
+	return 1
+}
+
+# Strict canonical manifest: exactly these 13 lines in this order; the shell regenerates nothing, it validates each.
+# Sets M_serial M_minsrc M_minschema M_schema M_img M_isz M_ish M_ksz M_ksha M_rsz M_rsha.
+parse_manifest() { # <file>
+	local f=$1 l1 l2 l3 l4 l5 l6 l7 l8 l9 l10 l11 l12 l13 rest
+	[ "$(wc -l < "$f")" = 13 ] && [ "$(tail -c1 "$f" | wc -l)" = 1 ] || return 1
+	[ -z "$(tr -d '\n -~' < "$f")" ] || return 1       # printable ASCII and newlines only
+	{ read -r l1; read -r l2; read -r l3; read -r l4; read -r l5; read -r l6; read -r l7; read -r l8; read -r l9; read -r l10; read -r l11; read -r l12; read -r l13; } < "$f" || return 1
+	[ "$l1" = 'ra80-02-v2-ota-manifest 2' ] && [ "$l2" = 'board xiaomi,ax3000-v2' ] && [ "$l3" = 'layout ra80v2-r0203-dual-ab-1' ] || return 1
+	[ "$l8" = 'peb 131072' ] && [ "$l9" = 'ubi 2048 4096' ] && [ "$l10" = 'env_writes 1' ] || return 1
+	set -- $l4; [ "$#" = 2 ] && [ "$1" = serial ] && is_uint "$2" && M_serial=$2 || return 1
+	set -- $l5; [ "$#" = 2 ] && [ "$1" = min_source_serial ] && is_uint "$2" && M_minsrc=$2 || return 1
+	set -- $l6; [ "$#" = 2 ] && [ "$1" = min_config_schema ] && is_uint "$2" && M_minschema=$2 || return 1
+	set -- $l7; [ "$#" = 2 ] && [ "$1" = config_schema ] && is_uint "$2" && M_schema=$2 || return 1
+	set -- $l11; [ "$#" = 4 ] && [ "$1" = image ] && is_uint "$3" && M_img=$2 M_isz=$3 M_ish=$4 || return 1
+	set -- $l12; [ "$#" = 4 ] && [ "$1" = volume ] && [ "$2" = kernel ] && is_uint "$3" && M_ksz=$3 M_ksha=$4 || return 1
+	set -- $l13; [ "$#" = 4 ] && [ "$1" = volume ] && [ "$2" = rootfs ] && is_uint "$3" && M_rsz=$3 M_rsha=$4 || return 1
+	case "$M_img" in ''|.*|*[!A-Za-z0-9._-]*) return 1 ;; esac
+	for rest in "$M_ish" "$M_ksha" "$M_rsha"; do
+		case "$rest" in *[!0-9a-f]*|'') return 1 ;; esac
+		[ "${#rest}" = 64 ] || return 1
+	done
+	[ "$M_minsrc" -le "$M_serial" ] && [ "$M_minschema" -le "$M_schema" ] || return 1
+	return 0
+}
+
+local_state() {
+	BOARD=$(cat "$R/tmp/sysinfo/board_name" 2>/dev/null) || die 'no board name'
+	[ "$BOARD" = 'xiaomi,ax3000-v2' ] && [ "$(cat "$ETC/board" 2>/dev/null)" = "$BOARD" ] || die "board is '$BOARD', this updater is for xiaomi,ax3000-v2 only"
+	LOCAL_SERIAL=$(cat "$ETC/serial" 2>/dev/null); is_uint "$LOCAL_SERIAL" || die "$ETC/serial missing or not an integer"
+	LOCAL_SCHEMA=$(cat "$ETC/config-schema" 2>/dev/null); is_uint "$LOCAL_SCHEMA" || die "$ETC/config-schema missing or not an integer"
+}
+
+get_manifest() {
+	local url
+	url=$(cat "$ETC/url" 2>/dev/null) || die "no update URL in $ETC/url"
+	[ -n "$url" ] || die "empty update URL"
+	URL=$url
+	mkdir -p "$WORKROOT" || die "cannot create $WORKROOT"
+	WORK=$(mktemp -d "$WORKROOT/run.XXXXXX") || die 'cannot create a work directory'
+	fetch "$url/manifest.txt" "$WORK/manifest.txt" 2>/dev/null || die "cannot fetch $url/manifest.txt"
+	fetch "$url/manifest.txt.sig" "$WORK/manifest.txt.sig" 2>/dev/null || die "cannot fetch $url/manifest.txt.sig"
+	verify_signature "$WORK/manifest.txt" "$WORK/manifest.txt.sig" || die "manifest signature does not verify against $ETC/keys"
+	parse_manifest "$WORK/manifest.txt" || die 'manifest is not the canonical schema-2 text'
+	local_state
+	[ "$LOCAL_SERIAL" -ge "$M_minsrc" ] || die "installed serial $LOCAL_SERIAL is below min_source_serial $M_minsrc: install the intermediate release first"
+	[ "$LOCAL_SCHEMA" -ge "$M_minschema" ] || die "config schema $LOCAL_SCHEMA is below min_config_schema $M_minschema"
+	[ "$M_schema" -ge "$LOCAL_SCHEMA" ] || die "manifest config schema $M_schema is lower than the installed $LOCAL_SCHEMA: keep-config would not be compatible (downgrade needs a separate signed recovery path)"
+}
+
+cmd_check() {
+	get_manifest
+	if [ "$M_serial" -gt "$LOCAL_SERIAL" ]; then say "UPDATE AVAILABLE: serial $M_serial (installed $LOCAL_SERIAL), image $M_img"; return 0; fi
+	say "UP TO DATE: installed serial $LOCAL_SERIAL, manifest serial $M_serial"; return 3
+}
+
+cmd_status() {
+	local slot f
+	slot=$(v2_running_slot) || slot='unproven'
+	say "slot: $slot"
+	say "serial: $(cat "$ETC/serial" 2>/dev/null)"
+	say "config-schema: $(cat "$ETC/config-schema" 2>/dev/null)"
+	for f in pending last-result; do
+		[ -r "$ETC/$f" ] && { say "$f:"; sed 's/^/  /' "$ETC/$f"; }
+	done
+	return 0
+}
+
+cmd_clear() { rm -f "$ETC/pending"; say 'pending marker removed'; }
+
+mem_kb() { sed -n 's/^MemAvailable:[[:space:]]*\([0-9]*\) kB.*/\1/p' "$MEMINFO" | head -n1; }
+
+cmd_apply() {
+	local want= restart= slot tn avail need img cfg boot_id grc
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		--serial) [ $# -ge 2 ] || die '--serial needs a value'; want=$2; shift ;;
+		--restart) restart=1 ;;
+		*) die "unknown option $1" ;;
+		esac
+		shift
+	done
+	[ -n "$want" ] || die "apply needs --serial N (the serial 'check' reported)"
+	mkdir -p "$WORKROOT" && mkdir "$WORKROOT.lock" 2>/dev/null || die "another ra80-ota run holds $WORKROOT.lock"
+	HAVE_LOCK=1
+	get_manifest
+	[ "$want" = "$M_serial" ] || die "--serial $want does not match the manifest serial $M_serial"
+	[ "$M_serial" -gt "$LOCAL_SERIAL" ] || die "manifest serial $M_serial is not newer than the installed $LOCAL_SERIAL (no downgrade or replay)"
+	[ ! -e "$ETC/pending" ] || die "an earlier update is unresolved ($ETC/pending): run 'ra80-ota status', then 'ra80-ota clear-pending'"
+	slot=$(v2_running_slot) || die 'the running slot cannot be proven (ubi0 mtd, label, offset, size, ubi.mtd=)'
+	tn=$(v2_target_mtd "$slot") || die 'the target slot cannot be resolved unambiguously'
+	boot_id=$(cat "$R/proc/sys/kernel/random/boot_id") || die 'no boot id'
+	# nothing may be erased unless the arm could succeed afterwards (confirmed running slot, no guard write this boot)
+	"$GUARD" --can-arm "$boot_id" >/dev/null || die 'the running slot is not in a confirmed state (or the guard already wrote this boot): refusing to erase the other slot'
+	avail=$(mem_kb); need=$(( M_isz / 1024 + MIN_FREE_KB ))
+	{ is_uint "${avail:-}" && [ "$avail" -ge "$need" ]; } || die "free RAM ${avail:-?} kB, need $need kB (image + 25 MB)"
+	img=$WORK/image.ubi
+	fetch "$URL/$M_img" "$img" 2>/dev/null || die "cannot fetch image $M_img"
+	[ "$(wc -c < "$img")" = "$M_isz" ] || die 'image size differs from the signed manifest'
+	[ "$(sha256sum < "$img" | cut -d' ' -f1)" = "$M_ish" ] || die 'image sha256 differs from the signed manifest'
+	v2_image_sane "$img" || die 'image failed the whole-PEB / UBI-magic check'
+	# the marker travels in the keep-config tar to the new slot (its guard compares the serial before promoting)
+	printf 'serial=%s\nfrom=%s\ntarget_mtd=%s\nimage_sha256=%s\n' "$M_serial" "$slot" "$tn" "$M_ish" > "$ETC/pending.new" && sync &&
+		mv "$ETC/pending.new" "$ETC/pending" || die "cannot write $ETC/pending"
+	cfg=$WORK/config.tgz
+	if ! sysupgrade -b "$cfg" >/dev/null 2>&1 || [ ! -s "$cfg" ]; then rm -f "$ETC/pending"; die 'cannot create the keep-config tar'; fi
+	rm -f "$WORKROOT/verified"
+	"$GUARD" --can-arm "$boot_id" >/dev/null || { rm -f "$ETC/pending"; die 'the boot state changed while staging: refusing to erase the other slot'; }
+	say "writing slot $((1 - slot)) (mtd$tn); the running slot $slot stays intact"
+	KEEP=1
+	if ! v2_write_target "$tn" "$img" "$cfg" "$M_ksz" "$M_ksha" "$M_rsz" "$M_rsha"; then
+		rm -f "$ETC/pending"; rm -f "$WORKROOT/verified"
+		die "write or read-back of mtd$tn failed: the target slot is invalid until re-written, the running slot and the environment are untouched"
+	fi
+	printf 'boot_id=%s\nserial=%s\nmtd=%s\n' "$boot_id" "$M_serial" "$tn" > "$WORKROOT/verified"
+	# from here on a dropped session must not abandon the arm batch half-way: the guard ignores HUP/INT/TERM once it writes,
+	# so this shell must not report "untouched" because it was signalled
+	trap '' INT TERM HUP
+	"$GUARD" --arm-trial "$boot_id"; grc=$?
+	rm -f "$WORKROOT/verified"
+	case "$grc" in
+	0) ;;
+	1) die "slot written and verified but the trial could NOT be armed (guard refused, environment unchanged). The running slot is untouched. Clear /etc/ota/pending to retry" ;;
+	*) echo "ENV STATE UNKNOWN: the guard ended with status $grc (write outcome unknown). Do NOT restart and do NOT re-apply; inspect the unit over UART. $ETC/pending is kept." >&2
+	   exit 4 ;;
+	esac
+	say "ARMED: the next restart test-boots slot $((1 - slot)) (serial $M_serial); if it is not confirmed within 300 s the supervisor restarts it and the loader returns to slot $slot"
+	[ -z "$restart" ] || { sync; $RESTART; }
+	return 0
+}
+
+# ---- rollback (parity with RA80-01 `ra80-ota rollback --yes`) ----------------------------------------------------------------------
+# A record is the four lines the updater wrote into /etc/ota/pending of the slot that WROTE the other one (serial of the written image, from=<writer slot>,
+# target_mtd, image_sha256); the guard of the written slot turns it into /etc/ota/last-result (result=promoted|returned, slot=<own slot>, then the same four lines).
+# Rollback to the other slot Y is allowed only when both overlays carry the SAME record in a consistent role (the pair was written and confirmed together, and
+# nothing has rewritten either since: a rewrite formats the slot, so its overlay and its records are gone):
+#   F  running X = promoted written slot (last-result promoted, serial = /etc/ota/serial); Y = its writer: Y keeps the pending marker of that very write,
+#      and its OWN promotion record (last-result promoted slot=Y serial=S, S < the written serial) = a recorded, once confirmed image.
+#   R  running X = the writer, back again by an earlier rollback or a failed trial (last-result returned); Y = the written slot: pending ABSENT, last-result promoted
+#      slot=Y with the SAME four lines. If the trial of Y had failed, Y has no promotion record, so this refuses.
+# The record of Y is read from its own overlay, mounted read-only on ubi1 (nothing is written to it).
+valid_rec() { # <serial line> <from line> <mtd line> <sha line>; sets P_serial P_from P_mtd P_sha
+	case "$1" in serial=*) P_serial=${1#serial=} ;; *) return 1 ;; esac
+	case "$2" in from=0) P_from=0; P_mtd=19 ;; from=1) P_from=1; P_mtd=18 ;; *) return 1 ;; esac
+	is_uint "$P_serial" && [ "$3" = "target_mtd=$P_mtd" ] || return 1
+	case "$4" in image_sha256=*) P_sha=${4#image_sha256=} ;; *) return 1 ;; esac
+	case "$P_sha" in *[!0-9a-f]*|'') return 1 ;; esac
+	[ "${#P_sha}" = 64 ]
+}
+read_pending() { # <file>: exactly four canonical lines; sets REC (the four lines joined by |) and P_*
+	local f=$1 a b c d
+	[ -f "$f" ] && [ ! -L "$f" ] && [ "$(wc -l < "$f")" = 4 ] && [ "$(tail -c1 "$f" | wc -l)" = 1 ] && [ -z "$(tr -d '\n -~' < "$f")" ] || return 1
+	{ read -r a; read -r b; read -r c; read -r d; } < "$f"
+	valid_rec "$a" "$b" "$c" "$d" || return 1
+	REC="$a|$b|$c|$d"
+}
+read_lastresult() { # <file>: exactly six canonical lines; sets LR_result LR_slot REC P_*
+	local f=$1 a b c d e g
+	[ -f "$f" ] && [ ! -L "$f" ] && [ "$(wc -l < "$f")" = 6 ] && [ "$(tail -c1 "$f" | wc -l)" = 1 ] && [ -z "$(tr -d '\n -~' < "$f")" ] || return 1
+	{ read -r a; read -r b; read -r c; read -r d; read -r e; read -r g; } < "$f"
+	case "$a" in result=promoted) LR_result=promoted ;; result=returned) LR_result=returned ;; *) return 1 ;; esac
+	case "$b" in slot=0) LR_slot=0 ;; slot=1) LR_slot=1 ;; *) return 1 ;; esac
+	valid_rec "$c" "$d" "$e" "$g" || return 1
+	REC="$c|$d|$e|$g"
+}
+
+# copy last-result and pending of the OTHER slot's overlay into $2 (read-only mount of its rootfs_data on ubi1); absent files stay absent
+read_other_overlay() { # <mtd number> <dir>
+	local tn=$1 d=$2 mnt=$WORKROOT/otherroot f
+	mkdir -p "$d" "$mnt" || return 1
+	ubiattach -m "$tn" -d 1 -O 2048 >/dev/null 2>&1 || ubiattach -m "$tn" -d 1 >/dev/null 2>&1 || { echo "cannot attach mtd$tn as ubi1" >&2; return 1; }
+	ATTACHED=1
+	v2_fact "$R/sys/class/ubi/ubi1/mtd_num" "$tn" && v2_fact "$R/sys/class/ubi/ubi1_2/name" rootfs_data || { echo "volume table of mtd$tn has no rootfs_data" >&2; return 1; }
+	mount -t ubifs -o ro ubi1:rootfs_data "$mnt" >/dev/null 2>&1 || { echo "cannot mount the overlay of mtd$tn read-only" >&2; return 1; }
+	MOUNTED=$mnt
+	for f in last-result pending; do
+		if [ -e "$mnt/upper/etc/ota/$f" ] || [ -L "$mnt/upper/etc/ota/$f" ]; then
+			[ -f "$mnt/upper/etc/ota/$f" ] && [ ! -L "$mnt/upper/etc/ota/$f" ] && cp "$mnt/upper/etc/ota/$f" "$d/$f" || { echo "unreadable /etc/ota/$f in the other overlay" >&2; return 1; }
+		fi
+	done
+	umount "$mnt" || return 1
+	MOUNTED=
+	ubidetach -d 1 >/dev/null 2>&1; ATTACHED=
+	return 0
+}
+
+cmd_rollback() {
+	local slot tn boot_id xrec xres ysl pser yser grc od
+	[ "$#" = 1 ] && [ "$1" = --yes ] || die "rollback test-boots the other slot: run exactly 'ra80-ota rollback --yes' to arm it"
+	mkdir -p "$WORKROOT" && mkdir "$WORKROOT.lock" 2>/dev/null || die "another ra80-ota run holds $WORKROOT.lock"
+	HAVE_LOCK=1
+	local_state
+	[ ! -e "$ETC/pending" ] || die "an update is unresolved ($ETC/pending): run 'ra80-ota status', then 'ra80-ota clear-pending'"
+	slot=$(v2_running_slot) || die 'the running slot cannot be proven (ubi0 mtd, label, offset, size, ubi.mtd=)'
+	tn=$(v2_target_mtd "$slot") || die 'the other slot cannot be resolved unambiguously'
+	ysl=$((1 - slot))
+	boot_id=$(cat "$R/proc/sys/kernel/random/boot_id") || die 'no boot id'
+	"$GUARD" --can-arm "$boot_id" >/dev/null || die 'the running slot is not in a confirmed state (or the guard already wrote this boot): refusing to arm'
+	# the running slot's own record
+	read_lastresult "$ETC/last-result" || die "no usable $ETC/last-result (six canonical lines): there is no record of the other slot"
+	xres=$LR_result; xrec=$REC
+	[ "$LR_slot" = "$slot" ] || die "$ETC/last-result belongs to slot $LR_slot, the running slot is $slot"
+	WORK=$(mktemp -d "$WORKROOT/run.XXXXXX") || die 'cannot create a work directory'
+	od=$WORK/other
+	read_other_overlay "$tn" "$od" || die "cannot read the overlay of slot $ysl (mtd$tn) read-only: no record, nothing was written"
+	read_lastresult "$od/last-result" || die "slot $ysl has no usable promotion record (/etc/ota/last-result): it is not a known confirmed image"
+	[ "$LR_result" = promoted ] && [ "$LR_slot" = "$ysl" ] || die "slot $ysl has no promotion record of its own (result=$LR_result slot=$LR_slot): not a known confirmed image"
+	yser=${REC#serial=}; yser=${yser%%|*}
+	case "$xres" in
+	promoted)       # F: the running slot was written by the other one
+		[ -e "$od/pending" ] || die "slot $ysl keeps no pending marker of the write that produced this slot: the pair is not provable"
+		read_pending "$od/pending" || die "the pending marker of slot $ysl is not canonical"
+		[ "$REC" = "$xrec" ] || die "the pending marker of slot $ysl is not the record of this slot's promotion: the pair is not provable"
+		[ "$P_from" = "$ysl" ] || die "the record names slot $P_from as the writer, expected slot $ysl"
+		[ "$P_serial" = "$LOCAL_SERIAL" ] || die "the record serial $P_serial differs from the installed serial $LOCAL_SERIAL"
+		[ "$yser" -lt "$P_serial" ] || die "slot $ysl records serial $yser which is not older than $P_serial"
+		;;
+	returned)       # R: the running slot is the writer
+		[ ! -e "$od/pending" ] || die "slot $ysl has a pending marker: it is not a settled promoted image"
+		[ "$REC" = "$xrec" ] || die "slot $ysl does not carry the same record as this slot: it is not the image this slot wrote and confirmed"
+		[ "$P_from" = "$slot" ] || die "the record names slot $P_from as the writer, expected slot $slot"
+		;;
+	esac
+	rm -f "$WORKROOT/verified"
+	# the arm is the updater's own guarded batch: the guard wants the verified-target marker and a pending file for THIS boot; both are temporary
+	printf 'serial=%s\nfrom=%s\ntarget_mtd=%s\nimage_sha256=%064d\n' "$yser" "$slot" "$tn" 0 > "$ETC/pending.new" && sync && mv "$ETC/pending.new" "$ETC/pending" || die "cannot write $ETC/pending"
+	printf 'boot_id=%s\nserial=%s\nmtd=%s\n' "$boot_id" "$yser" "$tn" > "$WORKROOT/verified"
+	trap '' INT TERM HUP
+	"$GUARD" --arm-trial "$boot_id"; grc=$?
+	rm -f "$WORKROOT/verified"
+	case "$grc" in
+	0) rm -f "$ETC/pending" ;;
+	1) rm -f "$ETC/pending"; die "the guard refused to arm (environment unchanged); nothing was written" ;;
+	*) echo "ENV STATE UNKNOWN: the guard ended with status $grc (write outcome unknown). Do NOT restart and do NOT retry; inspect the unit over UART. $ETC/pending is kept." >&2
+	   exit 4 ;;
+	esac
+	say "ARMED (rollback): the next restart test-boots slot $ysl (serial $yser); if it is not confirmed within 300 s the supervisor restarts it and the loader returns to slot $slot"
+	return 0
+}
+
+case "${1:-}" in
+check) shift; cmd_check "$@" ;;
+apply) shift; cmd_apply "$@" ;;
+status) shift; cmd_status "$@" ;;
+clear-pending) shift; cmd_clear "$@" ;;
+rollback) shift; cmd_rollback "$@" ;;
+*) echo 'usage: ra80-ota check | apply --serial N [--restart] | rollback --yes | status | clear-pending' >&2; exit 2 ;;
+esac

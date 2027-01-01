@@ -1,0 +1,3 @@
+#!/bin/sh
+# Runs once per boot from /etc/init.d/ra80-ab (S99): one guard attempt. The guard waits (<= 60 s) for the local network facts itself.
+exec /usr/sbin/ra80-ab-guard --confirm-this-boot "$(cat /proc/sys/kernel/random/boot_id)"

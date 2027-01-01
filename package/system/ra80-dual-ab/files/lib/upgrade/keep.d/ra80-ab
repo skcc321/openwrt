@@ -1,0 +1,4 @@
+/etc/dropbear/
+/etc/ota/url
+/etc/ota/pending
+/etc/ota/last-result

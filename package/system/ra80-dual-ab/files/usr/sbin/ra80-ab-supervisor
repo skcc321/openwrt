@@ -1,0 +1,60 @@
+#!/bin/sh
+# RA80-02 R0203 trial supervisor (docs/ra80-02-dual-openwrt-ab.md section 2.3). READ-ONLY on flash.
+# If this boot is a loader-written, still unconfirmed trial of THIS slot (ota=1 bs=0 last=other, rootfs=slot) and the
+# guard has not confirmed it by DEADLINE seconds of uptime, restart the system: the loader then returns to the other
+# slot. It never writes the environment. Seam RA80_AB_ROOT as in ra80-ab-guard (tests only).
+set -fu
+export LC_ALL=C
+umask 077
+R=${RA80_AB_ROOT:-}
+DEADLINE=300; POLL=10; RESTART=reboot
+[ -z "$R" ] || { DEADLINE=${RA80_AB_DEADLINE:-300}; POLL=${RA80_AB_POLL:-10}; RESTART=${RA80_AB_RESTART:-reboot}; }
+say() { logger -t ra80-ab-supervisor -- "$*" 2>/dev/null || :; printf '%s\n' "$*"; }
+up() { awk '{printf "%d", $1}' "$R/proc/uptime"; }
+
+# own slot from the live ubi device (same proof as the guard, reduced to what the decision needs)
+slot() {
+    local n
+    n=$(cat "$R/sys/class/ubi/ubi0/mtd_num") || return 1
+    case "$n" in
+    18) [ "$(cat "$R/sys/class/mtd/mtd18/name")" = rootfs ] && echo 0 ;;
+    19) [ "$(cat "$R/sys/class/mtd/mtd19/name")" = rootfs_1 ] && echo 1 ;;
+    *) return 1 ;;
+    esac
+}
+# prints "trial" | "other"; non-zero when the environment cannot be read cleanly (then it does nothing)
+state() {
+    local d s
+    d=$(mktemp -d "$R/tmp/ra80-ab-sup.XXXXXX") || return 1
+    s=$1
+    dd if="$R/dev/mtd10ro" of="$d/env" bs=65536 count=1 2>/dev/null || { rm -rf "$d"; return 1; }
+    printf '%s 0x0 0x10000 0x20000 1\n' "$d/env" > "$d/cfg"
+    fw_printenv -c "$d/cfg" > "$d/p" 2> "$d/e" || { rm -rf "$d"; return 1; }
+    if [ -s "$d/e" ]; then rm -rf "$d"; return 1; fi
+    awk -F= -v s="$s" '
+        {v[$1]=substr($0,length($1)+2)}
+        END {
+            if (v["flag_ota_reboot"]=="1" && v["flag_boot_success"]=="0" && v["flag_last_success"]==1-s && v["flag_boot_rootfs"]==s) print "trial"; else print "other"
+        }' "$d/p"
+    rm -rf "$d"
+}
+
+s=$(slot) || { say 'cannot prove the running slot: no action'; exit 0; }
+while :; do
+    st=$(state "$s") || { say 'environment not cleanly readable: no action'; exit 0; }
+    if [ "$st" != trial ]; then say "not an unconfirmed trial ($st): supervisor done"; exit 0; fi
+    if [ "$(up)" -ge "$DEADLINE" ]; then
+        # never restart while the guard (or the updater's arm) holds the lock: a restart between erase and program of the
+        # single-copy environment could tear it. Re-read the state under the lock.
+        exec 9>"$R/tmp/ra80-ab-guard.lock"
+        if flock -n 9; then
+            st=$(state "$s") || { say 'environment not cleanly readable under the lock: no action'; exit 0; }
+            [ "$st" = trial ] || { say "not an unconfirmed trial any more ($st): supervisor done"; exit 0; }
+            say "unconfirmed trial of slot $s after ${DEADLINE}s: restarting so the loader returns to the other slot"
+            sync; $RESTART; exit 0
+        fi
+        say 'guard holds the lock: waiting'
+        exec 9>&-
+    fi
+    sleep "$POLL"
+done
