@@ -173,11 +173,22 @@ linksys_mx_pre_upgrade() {
 }
 
 platform_check_image() {
+	case "$(board_name)" in
+	xiaomi,ax3000-v2)
+		echo "xiaomi,ax3000-v2: no install or sysupgrade path is supported yet" >&2
+		# 74: not forceable, so "sysupgrade -F" stops here, before stage2
+		return 74
+		;;
+	esac
 	return 0;
 }
 
 platform_pre_upgrade() {
 	case "$(board_name)" in
+	xiaomi,ax3000-v2)
+		echo "xiaomi,ax3000-v2: no install or sysupgrade path is supported yet" >&2
+		exit 1
+		;;
 	avm,fritzbox-4050)
 		fritzbox_remove_oem_ubi_volumes
 		;;
@@ -190,6 +201,10 @@ platform_pre_upgrade() {
 
 platform_do_upgrade() {
 	case "$(board_name)" in
+	xiaomi,ax3000-v2)
+		echo "xiaomi,ax3000-v2: no install or sysupgrade path is supported yet" >&2
+		exit 1
+		;;
 	avm,fritzbox-4050)
 		sync
 		CI_KERNPART="fit0"

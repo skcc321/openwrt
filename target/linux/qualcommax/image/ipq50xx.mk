@@ -497,6 +497,25 @@ ifneq ($(CONFIG_TARGET_ROOTFS_INITRAMFS),)
 endif
 endef
 
+# Xiaomi AX3000 V2 (RA80V2 / R0203, YT9215S). Board support only: the device
+# builds the initramfs FIT for a RAM boot and no flashable image. There is no
+# install or sysupgrade path until one is proven on the unit (platform.sh
+# refuses). The radios are disabled and no radio firmware or board data is
+# packaged.
+define Device/xiaomi_ax3000-v2
+	$(call Device/FitImageLzma)
+	DEVICE_VENDOR := Xiaomi
+	DEVICE_MODEL := AX3000
+	DEVICE_VARIANT := V2
+	DEVICE_DTS_CONFIG := config@mp03.3
+	SOC := ipq5018
+	BLOCKSIZE := 128k
+	PAGESIZE := 2048
+	NAND_SIZE := 128m
+	IMAGES :=
+endef
+TARGET_DEVICES += xiaomi_ax3000-v2
+
 define Device/xiaomi_ax6000
 	$(call Device/xiaomi_ipq50xx_ax_base)
 	DEVICE_MODEL := AX6000
